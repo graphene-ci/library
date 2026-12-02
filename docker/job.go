@@ -100,12 +100,16 @@ func jobActivity(ctx context.Context, spec JobSpec) (JobReport, error) {
 	// then finds no image, the pull's error is the real cause.
 	pullErr := pullImage(ctx, cli, spec.Config.Image)
 	// A leftover of the same name is a previous attempt that died before
-	// reporting: its state is unknowable, the name is ours.
-	if err := cli.ContainerRemove(ctx, spec.Name, container.RemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
-		return JobReport{}, fmt.Errorf("job %s: remove stale container: %w", spec.Name, err)
+	// reporting: its state is unknowable, the name is ours. Looked up
+	// first: a daemon behind an authorization plugin answers a removal of
+	// what does not exist with a refusal, not with not-found.
+	if _, err := cli.ContainerInspect(ctx, spec.Name); err == nil {
+		if err := cli.ContainerRemove(ctx, spec.Name, container.RemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+			return JobReport{}, fmt.Errorf("job %s: remove stale container: %w", spec.Name, err)
+		}
 	}
 	host := spec.hostConfig()
-	created, err := cli.ContainerCreate(ctx, withTelemetry(spec.Config, host), host, nil, nil, spec.Name)
+	created, err := cli.ContainerCreate(ctx, withTelemetry(ctx, spec.Config, host), host, nil, nil, spec.Name)
 	if err != nil {
 		if pullErr != nil {
 			return JobReport{}, fmt.Errorf("job %s: create: %w (pull %s: %w)", spec.Name, err, spec.Config.Image, pullErr)

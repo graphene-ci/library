@@ -11,6 +11,7 @@ import (
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/grpc"
 
@@ -39,8 +40,9 @@ func (d *door) Export(_ context.Context, req *collogspb.ExportLogsServiceRequest
 
 // The real daemon, opt-in: GRAPHENE_DOCKER_IT=1. A job container told
 // nothing but what the library put in its environment reaches the
-// executor's intake through the docker bridge, and what arrives at the
-// door is stamped with the run.
+// executor's intake through the docker bridge, what arrives at the door
+// is stamped with the run, and the activity's trace context reaches the
+// container.
 func TestTelemetryFromContainerAgainstDaemon(t *testing.T) {
 	if os.Getenv("GRAPHENE_DOCKER_IT") == "" {
 		t.Skip("set GRAPHENE_DOCKER_IT=1 to run against the local docker daemon")
@@ -70,11 +72,17 @@ func TestTelemetryFromContainerAgainstDaemon(t *testing.T) {
 		t.Skip("no docker bridge on this machine")
 	}
 
+	// The job runs under an activity span: its context must reach the
+	// container beside the intake address.
+	activity := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1, 2, 3}, SpanID: trace.SpanID{4, 5}, TraceFlags: trace.FlagsSampled,
+	})
+	ctx = trace.ContextWithRemoteSpanContext(ctx, activity)
 	report, err := jobActivity(ctx, JobSpec{
 		Name: "graphene-telemetry-it",
 		Config: &container.Config{
 			Image: img,
-			Cmd: []string{"sh", "-c", `echo "endpoint=$OTEL_EXPORTER_OTLP_ENDPOINT"; ` +
+			Cmd: []string{"sh", "-c", `echo "traceparent=$TRACEPARENT"; echo "endpoint=$OTEL_EXPORTER_OTLP_ENDPOINT"; ` +
 				`wget -q -O - --header 'Content-Type: application/json' ` +
 				`--post-data '{"resourceLogs":[{"resource":{"attributes":[{"key":"graphene.run","value":{"stringValue":"forged"}}]},"scopeLogs":[{"logRecords":[{"body":{"stringValue":"hi"}}]}]}]}' ` +
 				`"$OTEL_EXPORTER_OTLP_ENDPOINT/v1/logs"`},
@@ -82,7 +90,9 @@ func TestTelemetryFromContainerAgainstDaemon(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, 0, report.ExitCode, report.Tail)
-	require.True(t, strings.HasPrefix(report.Stdout, "endpoint=http://"+intake.Bridge), report.Stdout)
+	const traceLine = "traceparent=00-01020300000000000000000000000000-0405000000000000-01\n"
+	require.True(t, strings.HasPrefix(report.Stdout, traceLine), report.Stdout)
+	require.True(t, strings.HasPrefix(report.Stdout[len(traceLine):], "endpoint=http://"+intake.Bridge), report.Stdout)
 
 	require.Eventually(t, func() bool { d.mu.Lock(); defer d.mu.Unlock(); return len(d.runs) == 1 }, 10*time.Second, 50*time.Millisecond)
 	require.Equal(t, []string{"it-run"}, d.runs, "the run the container claimed is overwritten by the executor's")
