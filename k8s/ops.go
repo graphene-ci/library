@@ -30,7 +30,11 @@ import (
 const (
 	applyActivityName   = "k8s.apply"
 	observeActivityName = "k8s.observe"
-	deleteActivityName  = "k8s.delete"
+	// probeActivityNamePrefix opens the per-kind probes: the prefix and
+	// the kind. A probe judges the object where the object is and carries
+	// the judgement, not the object.
+	probeActivityNamePrefix = "k8s.probe."
+	deleteActivityName      = "k8s.delete"
 	// conditionsActivityName reports what the controller says about an
 	// object while it converges.
 	conditionsActivityName = "k8s.conditions"
@@ -214,4 +218,77 @@ func (c *Client) ObjectClient(ctx context.Context, object *unstructured.Unstruct
 		return nil, err
 	}
 	return cli.Resource(gvr).Namespace(u.GetNamespace()), nil
+}
+
+// probeRequest asks what an object is now. It carries the object's
+// identity, not the object: a tick that finds nothing changed must not put
+// the object into the history again.
+type probeRequest struct {
+	Kubeconfig pipeline.SecretRef `json:"kubeconfig"`
+	InCluster  bool               `json:"inCluster,omitempty"`
+	APIVersion string             `json:"apiVersion"`
+	Kind       string             `json:"kind"`
+	Namespace  string             `json:"namespace,omitempty"`
+	Name       string             `json:"name"`
+	// Seen is the resourceVersion the record last kept; the object is
+	// reported changed when the live one differs from it.
+	Seen string `json:"seen,omitempty"`
+	// Judge asks for the kind's verdict on the object — its conditions
+	// and what the kind's ready and failed knowledge say of it — for the
+	// caller that waits for the object to converge. Without it the probe
+	// says only whether the object is there and whether it changed.
+	Judge bool `json:"judge,omitempty"`
+	// Reported is the summary of the conditions the record last wrote
+	// down; the conditions themselves travel only when their summary
+	// differs from it.
+	Reported string `json:"reported,omitempty"`
+	// WithObject asks for the object itself, for the caller that keeps it.
+	WithObject bool `json:"withObject,omitempty"`
+}
+
+// probeResult is what an object is, as a record needs to know it.
+type probeResult struct {
+	Exists bool `json:"exists"`
+	// Changed says the object's resourceVersion is not the one the record
+	// kept.
+	Changed bool `json:"changed,omitempty"`
+	Ready   bool `json:"ready,omitempty"`
+	// Failure is what the kind's failed knowledge said of the object.
+	Failure    string               `json:"failure,omitempty"`
+	Summary    string               `json:"summary,omitempty"`
+	Conditions []contract.Condition `json:"conditions,omitempty"`
+	Object     map[string]any       `json:"object,omitempty"`
+}
+
+// identityRequest is the object's identity as the ops dial it: enough to
+// find the object, not the object.
+func identityRequest(req probeRequest) opRequest {
+	return opRequest{Kubeconfig: req.Kubeconfig, InCluster: req.InCluster, Manifest: map[string]any{
+		"apiVersion": req.APIVersion, "kind": req.Kind,
+		"metadata": map[string]any{"name": req.Name, "namespace": req.Namespace},
+	}}
+}
+
+// liveObject is the object as the cluster has it now; nil when there is
+// none.
+func liveObject(ctx context.Context, req probeRequest) (*unstructured.Unstructured, error) {
+	cli, gvr, u, err := dial(ctx, identityRequest(req))
+	if err != nil {
+		return nil, err
+	}
+	live, err := cli.Resource(gvr).Namespace(u.GetNamespace()).Get(ctx, u.GetName(), metav1.GetOptions{})
+	if errors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return live, nil
+}
+
+// resourceVersionOf is an object's resourceVersion, "" without one.
+func resourceVersionOf(obj map[string]any) string {
+	metadata, _ := obj["metadata"].(map[string]any)
+	version, _ := metadata["resourceVersion"].(string)
+	return version
 }

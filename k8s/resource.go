@@ -243,6 +243,7 @@ func ensureKindRecorded[T any](ctx pipeline.Context, kindKey string, cfg conf[T]
 
 	ctx.RecordActivity(applyActivityName, applyActivity)
 	ctx.RecordActivity(observeActivityName, observeActivity)
+	ctx.RecordActivity(e.probeActivityName(), e.probeActivity)
 	ctx.RecordActivity(deleteActivityName, deleteActivity)
 	ctx.RecordActivity(conditionsActivityName, conditionsActivity)
 	ctx.RecordWorker(func(w worker.Worker, _ client.Client) error {

@@ -1,6 +1,7 @@
 package k8slib
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -57,12 +58,71 @@ type kindEntry struct {
 	key string
 	cfg kindConfig
 	def *entdefine.Definition[k8sSpec, k8sState]
+	// live reads the kind's object as the cluster has it now; nil when
+	// there is none. A seam for tests, which have no cluster.
+	live func(context.Context, probeRequest) (*unstructured.Unstructured, error)
+}
+
+// probeActivityName is the kind's probe: one activity per kind, for the
+// kind's knowledge judges inside it.
+func (e *kindEntry) probeActivityName() string { return probeActivityNamePrefix + e.key }
+
+// probeActivity answers what the kind's object is now. Judged, it applies
+// the kind's knowledge where the object is and carries the verdict — the
+// conditions, ready, failed — instead of the object: a record that
+// checks its object every half minute and got the object back each time
+// spent 21 KB of history per check, and spends 1.3 KB for the verdict.
+// Unjudged, it says only whether the object is there and whether it
+// changed: what a tick or a finalizer needs.
+func (e *kindEntry) probeActivity(ctx context.Context, req probeRequest) (probeResult, error) {
+	live, err := e.live(ctx, req)
+	if err != nil || live == nil {
+		return probeResult{}, err
+	}
+	res := probeResult{
+		Exists:  true,
+		Changed: resourceVersionOf(live.Object) != req.Seen,
+	}
+	if req.WithObject {
+		res.Object = live.Object
+	}
+	if !req.Judge {
+		return res, nil
+	}
+	res.Ready = true
+	conditions := contract.ConditionsOf(live.Object)
+	res.Summary = contract.Summary(conditions)
+	if res.Summary != req.Reported {
+		res.Conditions = conditions
+	}
+	if e.cfg.ready != nil {
+		if res.Ready, err = e.cfg.ready(live.Object); err != nil {
+			return probeResult{}, err
+		}
+	}
+	if e.cfg.failed != nil {
+		if failure := e.cfg.failed(live.Object); failure != nil {
+			res.Failure, res.Ready = failure.Error(), false
+			// A failure is said with what the controller said of it.
+			res.Conditions = conditions
+		}
+	}
+	return res, nil
+}
+
+// probeOf is the probe of the object a spec declares.
+func (e *kindEntry) probeOf(spec k8sSpec) probeRequest {
+	u := unstructured.Unstructured{Object: spec.Manifest}
+	return probeRequest{
+		Kubeconfig: spec.Kubeconfig, InCluster: spec.InCluster,
+		APIVersion: u.GetAPIVersion(), Kind: u.GetKind(), Namespace: u.GetNamespace(), Name: u.GetName(),
+	}
 }
 
 // newKind builds a definition scoped to one pipeline preparation.
 func newKind(key string, cfg kindConfig) *kindEntry {
 	cfg.defaults()
-	e := &kindEntry{key: key, cfg: cfg}
+	e := &kindEntry{key: key, cfg: cfg, live: liveObject}
 	e.def = entdefine.New[k8sSpec, k8sState](entity.KindName(key),
 		entdefine.WithInit[k8sSpec, k8sState](e.initEntity),
 		entdefine.WithFinalize[k8sSpec, k8sState](e.finalizeEntity),
@@ -131,36 +191,53 @@ func (e *kindEntry) initEntity(ctx workflow.Context, spec k8sSpec) (k8sState, er
 	return st, err
 }
 
-// withdraw deletes a failed declaration's object and waits, bounded, for
-// it to be gone.
+// withdraw takes the object of a failed declaration out of the cluster
+// before the record closes, and waits for it to be gone for a bounded
+// time: the controller must not finish creating it an hour later, when
+// the quota frees up, for a record that no longer exists. Whatever is
+// still there is said aloud by the caller.
 func (e *kindEntry) withdraw(ctx workflow.Context, st k8sState) error {
 	if st.Live == nil {
 		return nil
 	}
 	actx := e.initCtx(ctx)
-	req := opRequest{Kubeconfig: st.Kubeconfig, InCluster: st.InCluster, Manifest: st.Live}
-	if err := workflow.ExecuteActivity(actx, deleteActivityName, req).Get(ctx, nil); err != nil {
+	if err := workflow.ExecuteActivity(actx, deleteActivityName, opRequest{
+		Kubeconfig: st.Kubeconfig, InCluster: st.InCluster, Manifest: st.Live}).Get(ctx, nil); err != nil {
 		return fmt.Errorf("delete: %w", err)
 	}
-	deadline := workflow.Now(ctx).Add(withdrawTimeout)
+	return e.awaitGone(ctx, actx, st, withdrawTimeout, e.cfg.pollInterval)
+}
+
+// awaitGone waits until the object is not in the cluster any more. A
+// bound above zero turns an object that outstays it into an error saying
+// how long it stayed; without one the wait is as long as the record's.
+func (e *kindEntry) awaitGone(ctx, actx workflow.Context, st k8sState, bound, every time.Duration) error {
+	u := unstructured.Unstructured{Object: st.Live}
+	probe := probeRequest{
+		Kubeconfig: st.Kubeconfig, InCluster: st.InCluster,
+		APIVersion: u.GetAPIVersion(), Kind: u.GetKind(), Namespace: u.GetNamespace(), Name: u.GetName(),
+	}
+	deadline := workflow.Now(ctx).Add(bound)
 	for {
-		var obs observation
-		if err := workflow.ExecuteActivity(actx, observeActivityName, req).Get(ctx, &obs); err != nil {
+		var res probeResult
+		if err := workflow.ExecuteActivity(actx, e.probeActivityName(), probe).Get(ctx, &res); err != nil {
 			return fmt.Errorf("observe: %w", err)
 		}
-		if !obs.Exists {
+		if !res.Exists {
 			return nil
 		}
-		if !workflow.Now(ctx).Before(deadline) {
-			return fmt.Errorf("still present after %s", withdrawTimeout)
+		if bound > 0 && !workflow.Now(ctx).Before(deadline) {
+			return fmt.Errorf("still present after %s", bound)
 		}
-		if err := workflow.Sleep(ctx, e.cfg.pollInterval); err != nil {
+		if err := workflow.Sleep(ctx, every); err != nil {
 			return err
 		}
 	}
 }
 
-// converge is the declaration proper: apply, then observe until ready.
+// converge is the declaration proper: apply, then probe until ready. The
+// probes carry the judgement, so a slow convergence costs little; the
+// object itself is fetched once, when the record keeps it.
 func (e *kindEntry) converge(ctx workflow.Context, spec k8sSpec) (k8sState, error) {
 	var st k8sState
 	owner := spec.Owner
@@ -180,41 +257,47 @@ func (e *kindEntry) converge(ctx workflow.Context, spec k8sSpec) (k8sState, erro
 		return st, fmt.Errorf("apply: %w", err)
 	}
 	deadline := workflow.Now(ctx).Add(e.cfg.timeout)
-	reported := ""
+	probe := e.probeOf(spec)
+	probe.Judge = true
 	for {
-		var obs observation
-		if err := workflow.ExecuteActivity(actx, observeActivityName, req).Get(ctx, &obs); err != nil {
-			return st, fmt.Errorf("observe: %s", contract.Explain(err.Error(), st.Conditions))
+		var res probeResult
+		if err := workflow.ExecuteActivity(actx, e.probeActivityName(), probe).Get(ctx, &res); err != nil {
+			return st, fmt.Errorf("observe: %s", contract.Explain(err.Error(), nil))
 		}
-		if obs.Exists {
-			st.Conditions = contract.ConditionsOf(obs.Manifest)
+		if res.Exists {
 			// What the controller says while the object converges is the
 			// record's news NOW — "the cloud refuses: quota exceeded" —
 			// not a line in the timeout twenty minutes later.
-			if summary := contract.Summary(st.Conditions); summary != reported {
-				reported = summary
-				_ = workflow.ExecuteActivity(actx, conditionsActivityName, conditionsNote{Conditions: st.Conditions}).Get(ctx, nil)
+			if res.Summary != probe.Reported {
+				probe.Reported = res.Summary
+				_ = workflow.ExecuteActivity(actx, conditionsActivityName, conditionsNote{Conditions: res.Conditions}).Get(ctx, nil)
 			}
-			if e.cfg.failed != nil {
-				if err := e.cfg.failed(obs.Manifest); err != nil {
-					return st, temporal.NewNonRetryableApplicationError(
-						contract.Explain("failed: "+err.Error(), st.Conditions), "k8s.failed", nil)
+			if res.Failure != "" {
+				return st, temporal.NewNonRetryableApplicationError(
+					contract.Explain("failed: "+res.Failure, res.Conditions), "k8s.failed", nil)
+			}
+			if res.Ready {
+				// Kept as it is the moment the record is ready to serve.
+				probe.WithObject = true
+				var kept probeResult
+				if err := workflow.ExecuteActivity(actx, e.probeActivityName(), probe).Get(ctx, &kept); err != nil {
+					return st, fmt.Errorf("keep the object: %s", contract.Explain(err.Error(), nil))
 				}
-			}
-			ready, err := e.cfg.ready(obs.Manifest)
-			if err != nil {
-				return st, fmt.Errorf("ready check: %w", err)
-			}
-			if ready {
-				st.Live = obs.Manifest
-				st.Kubeconfig = spec.Kubeconfig
-				st.InCluster = spec.InCluster
-				return st, nil
+				if kept.Exists && kept.Object != nil {
+					if !kept.Ready && kept.Failure != "" {
+						return st, temporal.NewNonRetryableApplicationError(
+							contract.Explain("failed: "+kept.Failure, kept.Conditions), "k8s.failed", nil)
+					}
+					if kept.Ready {
+						st.Live = kept.Object
+						return st, nil
+					}
+				}
 			}
 		}
 		if !workflow.Now(ctx).Before(deadline) {
 			return st, temporal.NewNonRetryableApplicationError(
-				contract.Explain(fmt.Sprintf("did not become ready within %s", e.cfg.timeout), st.Conditions), "k8s.timeout", nil)
+				contract.Explain(fmt.Sprintf("did not become ready within %s", e.cfg.timeout), res.Conditions), "k8s.timeout", nil)
 		}
 		if err := workflow.Sleep(ctx, e.cfg.pollInterval); err != nil {
 			return st, err
@@ -223,37 +306,51 @@ func (e *kindEntry) converge(ctx workflow.Context, spec k8sSpec) (k8sState, erro
 }
 
 // reconcileEntity is the drift tick: gone or drifted — re-apply and
-// count the heal.
+// count the heal. The tick probes: it learns whether the object is there
+// and whether it changed since the record kept it, and reads the object
+// itself only then. An object that did not change cannot have drifted
+// from what it was judged to be.
 func (e *kindEntry) reconcileEntity(ctx workflow.Context, ec *entdefine.Ctx[k8sSpec, k8sState]) error {
 	if ec.Phase() != entity.PhaseReady {
 		return nil
 	}
 	actx := e.activityCtx(ctx)
 	spec := ec.Spec()
-	req := opRequest{Kubeconfig: spec.Kubeconfig, InCluster: spec.InCluster, Manifest: spec.Manifest}
-	var obs observation
-	if err := workflow.ExecuteActivity(actx, observeActivityName, req).Get(ctx, &obs); err != nil {
+	st := ec.State()
+	probe := e.probeOf(spec)
+	probe.Seen = resourceVersionOf(st.Live)
+	var res probeResult
+	if err := workflow.ExecuteActivity(actx, e.probeActivityName(), probe).Get(ctx, &res); err != nil {
 		return err
 	}
-	st := ec.State()
-	drifted := !obs.Exists
-	if obs.Exists && e.cfg.drifted != nil {
-		var err error
-		drifted, err = e.cfg.drifted(spec.Manifest, obs.Manifest)
-		if err != nil {
-			return fmt.Errorf("drift check: %w", err)
+	drifted := !res.Exists
+	if res.Exists && res.Changed {
+		// Changed since it was kept: read it once and let the kind's
+		// knowledge judge.
+		var obs observation
+		if err := workflow.ExecuteActivity(actx, observeActivityName, identityRequest(probe)).Get(ctx, &obs); err != nil {
+			return fmt.Errorf("read the changed object: %w", err)
+		}
+		if obs.Exists {
+			st.Live = obs.Manifest
+			if e.cfg.drifted != nil {
+				var err error
+				if drifted, err = e.cfg.drifted(spec.Manifest, obs.Manifest); err != nil {
+					return fmt.Errorf("drift check: %w", err)
+				}
+			}
+		} else {
+			drifted = true
 		}
 	}
 	st.Drifted = drifted
 	if drifted {
+		req := opRequest{Kubeconfig: spec.Kubeconfig, InCluster: spec.InCluster, Manifest: spec.Manifest}
 		if err := workflow.ExecuteActivity(actx, applyActivityName, req).Get(ctx, nil); err != nil {
 			return fmt.Errorf("heal: %w", err)
 		}
 		st.Heals++
 		st.Drifted = false
-	}
-	if obs.Exists {
-		st.Live = obs.Manifest
 	}
 	return nil
 }
@@ -264,20 +361,9 @@ func (e *kindEntry) finalizeEntity(ctx workflow.Context, st *k8sState) error {
 		return nil
 	}
 	actx := e.activityCtx(ctx)
-	req := opRequest{Kubeconfig: st.Kubeconfig, InCluster: st.InCluster, Manifest: st.Live}
-	if err := workflow.ExecuteActivity(actx, deleteActivityName, req).Get(ctx, nil); err != nil {
+	if err := workflow.ExecuteActivity(actx, deleteActivityName, opRequest{
+		Kubeconfig: st.Kubeconfig, InCluster: st.InCluster, Manifest: st.Live}).Get(ctx, nil); err != nil {
 		return err
 	}
-	for {
-		var obs observation
-		if err := workflow.ExecuteActivity(actx, observeActivityName, req).Get(ctx, &obs); err != nil {
-			return err
-		}
-		if !obs.Exists {
-			return nil
-		}
-		if err := workflow.Sleep(ctx, 2*time.Second); err != nil {
-			return err
-		}
-	}
+	return e.awaitGone(ctx, actx, *st, 0, 2*time.Second)
 }

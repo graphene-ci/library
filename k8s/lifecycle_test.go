@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 // This exercises the actual entity workflow, independently of the pipeline
@@ -20,6 +21,7 @@ func TestEntityApplyHealFinalize(t *testing.T) {
 	env := suite.NewTestWorkflowEnvironment()
 	entry := newKind("k8s..v1.ConfigMap", kindConfig{reconcileEvery: time.Second, pollInterval: time.Second})
 	require.NoError(t, entry.def.Register(env))
+	env.RegisterActivityWithOptions(entry.probeActivity, activity.RegisterOptions{Name: entry.probeActivityName()})
 	var mu sync.Mutex
 	exists, applies, deletes := false, 0, 0
 	env.RegisterActivityWithOptions(func(_ context.Context, req opRequest) error {
@@ -31,13 +33,19 @@ func TestEntityApplyHealFinalize(t *testing.T) {
 		applies++
 		return nil
 	}, activity.RegisterOptions{Name: applyActivityName})
-	env.RegisterActivityWithOptions(func(_ context.Context, req opRequest) (observation, error) {
+	entry.live = func(_ context.Context, req probeRequest) (*unstructured.Unstructured, error) {
 		require.True(t, req.InCluster)
 		require.Empty(t, req.Kubeconfig.Name)
 		mu.Lock()
 		defer mu.Unlock()
-		return observation{Exists: exists, Manifest: req.Manifest}, nil
-	}, activity.RegisterOptions{Name: observeActivityName})
+		if !exists {
+			return nil, nil
+		}
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": req.APIVersion, "kind": req.Kind,
+			"metadata": map[string]any{"name": req.Name, "namespace": req.Namespace},
+		}}, nil
+	}
 	env.RegisterActivityWithOptions(func(_ context.Context, req opRequest) error {
 		require.True(t, req.InCluster)
 		require.Empty(t, req.Kubeconfig.Name)
@@ -77,15 +85,16 @@ func TestEntityReportsConditionsAndFailsOnTheHook(t *testing.T) {
 			return errors.New("quota will not change")
 		}})
 	require.NoError(t, entry.def.Register(env))
+	env.RegisterActivityWithOptions(entry.probeActivity, activity.RegisterOptions{Name: entry.probeActivityName()})
 	var notes []conditionsNote
 	env.RegisterActivityWithOptions(func(context.Context, opRequest) error { return nil }, activity.RegisterOptions{Name: applyActivityName})
-	env.RegisterActivityWithOptions(func(context.Context, opRequest) (observation, error) {
+	entry.live = func(context.Context, probeRequest) (*unstructured.Unstructured, error) {
 		if gone {
-			return observation{}, nil
+			return nil, nil
 		}
 		observed++
-		return observation{Exists: true, Manifest: quota}, nil
-	}, activity.RegisterOptions{Name: observeActivityName})
+		return &unstructured.Unstructured{Object: quota}, nil
+	}
 	env.RegisterActivityWithOptions(func(_ context.Context, n conditionsNote) error { notes = append(notes, n); return nil },
 		activity.RegisterOptions{Name: conditionsActivityName})
 	env.RegisterActivityWithOptions(func(context.Context, opRequest) error { gone = true; return nil }, activity.RegisterOptions{Name: deleteActivityName})
@@ -113,7 +122,7 @@ type cluster struct {
 	refused             map[string]any
 }
 
-func (c *cluster) register(env *testsuite.TestWorkflowEnvironment) {
+func (c *cluster) register(env *testsuite.TestWorkflowEnvironment, entry *kindEntry) {
 	env.RegisterActivityWithOptions(func(context.Context, opRequest) error {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -124,20 +133,21 @@ func (c *cluster) register(env *testsuite.TestWorkflowEnvironment) {
 		}
 		return nil
 	}, activity.RegisterOptions{Name: applyActivityName})
+	// Every look at the object — the probe's and the observe stub's — is
+	// one observation the object may survive its delete.
+	entry.live = func(context.Context, probeRequest) (*unstructured.Unstructured, error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.look(), nil
+	}
 	env.RegisterActivityWithOptions(func(context.Context, opRequest) (observation, error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if c.deletes > 0 && !c.stuck {
-			if c.lingers > 0 {
-				c.lingers--
-			} else {
-				c.exists = false
-			}
-		}
-		if !c.exists {
+		live := c.look()
+		if live == nil {
 			return observation{}, nil
 		}
-		return observation{Exists: true, Manifest: c.refused}, nil
+		return observation{Exists: true, Manifest: live.Object}, nil
 	}, activity.RegisterOptions{Name: observeActivityName})
 	env.RegisterActivityWithOptions(func(context.Context, opRequest) error {
 		c.mu.Lock()
@@ -152,6 +162,22 @@ func (c *cluster) register(env *testsuite.TestWorkflowEnvironment) {
 		c.notes = append(c.notes, n)
 		return nil
 	}, activity.RegisterOptions{Name: conditionsActivityName})
+}
+
+// look is the object as the fake cluster has it; nil when it is gone.
+// Callers hold the mutex.
+func (c *cluster) look() *unstructured.Unstructured {
+	if c.deletes > 0 && !c.stuck {
+		if c.lingers > 0 {
+			c.lingers--
+		} else {
+			c.exists = false
+		}
+	}
+	if !c.exists {
+		return nil
+	}
+	return &unstructured.Unstructured{Object: c.refused}
 }
 
 func refusedNetwork() map[string]any {
@@ -176,8 +202,9 @@ func TestFailedDeclarationWithdrawsItsObject(t *testing.T) {
 			env := suite.NewTestWorkflowEnvironment()
 			entry := newKind("k8s..v1.ConfigMap", cfg)
 			require.NoError(t, entry.def.Register(env))
+			env.RegisterActivityWithOptions(entry.probeActivity, activity.RegisterOptions{Name: entry.probeActivityName()})
 			c := &cluster{refused: refusedNetwork(), lingers: 3}
-			c.register(env)
+			c.register(env, entry)
 			env.ExecuteWorkflow("k8s..v1.ConfigMap", map[string]any{"spec": k8sSpec{InCluster: true, Manifest: c.refused, Owner: "run/test"}})
 			require.Error(t, env.GetWorkflowError(), "the declaration still fails")
 			c.mu.Lock()
@@ -200,8 +227,9 @@ func TestFailedDeclarationSaysWhatItLeft(t *testing.T) {
 	entry := newKind("k8s..v1.ConfigMap", kindConfig{pollInterval: time.Second, timeout: time.Hour,
 		failed: func(map[string]any) error { return errors.New("quota will not change") }})
 	require.NoError(t, entry.def.Register(env))
+	env.RegisterActivityWithOptions(entry.probeActivity, activity.RegisterOptions{Name: entry.probeActivityName()})
 	c := &cluster{refused: refusedNetwork(), stuck: true}
-	c.register(env)
+	c.register(env, entry)
 	env.ExecuteWorkflow("k8s..v1.ConfigMap", map[string]any{"spec": k8sSpec{InCluster: true, Manifest: c.refused, Owner: "run/test"}})
 	err := env.GetWorkflowError()
 	require.ErrorContains(t, err, "failed: quota will not change", "the reason stays the declaration's own")
@@ -218,8 +246,9 @@ func TestDeletionDuringInitIsTheFinalizers(t *testing.T) {
 	env := suite.NewTestWorkflowEnvironment()
 	entry := newKind("k8s..v1.ConfigMap", kindConfig{pollInterval: time.Second, timeout: time.Hour})
 	require.NoError(t, entry.def.Register(env))
+	env.RegisterActivityWithOptions(entry.probeActivity, activity.RegisterOptions{Name: entry.probeActivityName()})
 	c := &cluster{refused: refusedNetwork()}
-	c.register(env)
+	c.register(env, entry)
 	env.RegisterDelayedCallback(func() { env.SignalWorkflow(entity.DeleteSignalName, nil) }, 3*time.Second)
 	env.ExecuteWorkflow("k8s..v1.ConfigMap", map[string]any{"spec": k8sSpec{InCluster: true, Manifest: c.refused, Owner: "run/test"}})
 	require.NoError(t, env.GetWorkflowError())
