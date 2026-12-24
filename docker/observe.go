@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"fmt"
 	cerrdefs "github.com/containerd/errdefs"
-	"io"
 	"strconv"
 	"time"
 
@@ -112,12 +111,30 @@ func observeActivity(ctx context.Context, req observeRequest) (observeResult, er
 	return res, nil
 }
 
-// shipStatsOf ships one docker stats reading of a container.
+// shipStatsOf ships one docker stats reading of a container. Not the
+// one-shot form: it carries no previous reading, and the CPU load is a
+// difference of two — docker takes them about a second apart, as
+// `docker stats --no-stream` does. One-shot readings put a container
+// busy on a whole core at a few hundredths of a percent.
 func shipStatsOf(ctx context.Context, cli *dockerclient.Client, id string) {
-	if stats, serr := cli.ContainerStatsOneShot(ctx, id); serr == nil {
-		shipStats(ctx, stats.Body)
-		_ = stats.Body.Close()
+	s, ok := readStats(ctx, cli, id)
+	if !ok {
+		return
 	}
+	if err := obs.Ship(ctx, statsSeries(s, time.Now())...); err != nil {
+		obs.Warn(ctx, "stats export failed", obs.Str("error", err.Error()))
+	}
+}
+
+// readStats takes one stats reading of a container from the daemon.
+func readStats(ctx context.Context, cli *dockerclient.Client, id string) (container.StatsResponse, bool) {
+	var s container.StatsResponse
+	stats, err := cli.ContainerStats(ctx, id, false)
+	if err != nil {
+		return s, false
+	}
+	defer func() { _ = stats.Body.Close() }()
+	return s, json.NewDecoder(stats.Body).Decode(&s) == nil
 }
 
 // reportTransition makes a status change the record's news: a louder
@@ -210,23 +227,17 @@ func splitDockerStamp(line string) (int64, string) {
 	return 0, line
 }
 
-// shipStats renders one docker stats sample as gauges of this beat's
+// statsSeries renders one docker stats sample as gauges of this beat's
 // moment: what the container uses NOW, not a distribution and not a
 // reading repeated until the next beat.
-func shipStats(ctx context.Context, body io.Reader) {
-	var s container.StatsResponse
-	if json.NewDecoder(body).Decode(&s) != nil {
-		return
-	}
-	if err := obs.Ship(ctx, statsSeries(s, time.Now())...); err != nil {
-		obs.Warn(ctx, "stats export failed", obs.Str("error", err.Error()))
-	}
-}
-
-// statsSeries is the beat's reading of a docker stats sample.
 func statsSeries(s container.StatsResponse, at time.Time) []obs.Series {
 	out := []obs.Series{{Name: "docker.container.memory.bytes", Kind: obs.GaugeSeries,
-		Points: []obs.Sample{{At: at, Value: float64(s.MemoryStats.Usage)}}}}
+		Points: []obs.Sample{{At: at, Value: float64(memoryInUse(s.MemoryStats))}}}}
+	// Without a previous reading the "delta" is everything since the host
+	// booted: not the load now, and no reading.
+	if s.PreCPUStats.SystemUsage == 0 {
+		return out
+	}
 	cpuDelta := float64(s.CPUStats.CPUUsage.TotalUsage - s.PreCPUStats.CPUUsage.TotalUsage)
 	sysDelta := float64(s.CPUStats.SystemUsage - s.PreCPUStats.SystemUsage)
 	if sysDelta > 0 && cpuDelta >= 0 {
@@ -234,4 +245,21 @@ func statsSeries(s container.StatsResponse, at time.Time) []obs.Series {
 			Points: []obs.Sample{{At: at, Value: cpuDelta / sysDelta * float64(s.CPUStats.OnlineCPUs) * 100}}})
 	}
 	return out
+}
+
+// memoryInUse is what `docker stats` shows: the usage without the
+// inactive page cache, which the kernel drops at will — counting it, a
+// container that read a large file looks as if it held the file.
+// cgroup v1 names it total_inactive_file, v2 inactive_file.
+func memoryInUse(m container.MemoryStats) uint64 {
+	if v, v1 := m.Stats["total_inactive_file"]; v1 {
+		if v < m.Usage {
+			return m.Usage - v
+		}
+		return m.Usage
+	}
+	if v := m.Stats["inactive_file"]; v < m.Usage {
+		return m.Usage - v
+	}
+	return m.Usage
 }

@@ -298,6 +298,38 @@ func TestStatsSeries(t *testing.T) {
 
 	s.CPUStats.SystemUsage = s.PreCPUStats.SystemUsage
 	require.Len(t, statsSeries(s, at), 1, "no system delta, no cpu reading")
+
+	// A one-shot answer has no previous reading: its "delta" is everything
+	// since the host booted, not the load now, and is no reading.
+	s.CPUStats.SystemUsage = 10_000_000_000
+	s.PreCPUStats = container.CPUStats{}
+	require.Len(t, statsSeries(s, at), 1, "no previous reading, no cpu reading")
+}
+
+// Memory is what docker stats shows: the usage without the page cache the
+// kernel may drop at will.
+func TestStatsMemoryLeavesOutTheCache(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		stats map[string]uint64
+		want  uint64
+	}{
+		{name: "cgroup v2", stats: map[string]uint64{"inactive_file": 30 << 20}, want: 40 << 20},
+		{name: "cgroup v1", stats: map[string]uint64{"total_inactive_file": 20 << 20, "inactive_file": 1}, want: 50 << 20},
+		{name: "no cache figure", want: 70 << 20},
+		{name: "cache over usage", stats: map[string]uint64{"inactive_file": 80 << 20}, want: 70 << 20},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var s container.StatsResponse
+			s.MemoryStats.Usage = 70 << 20
+			s.MemoryStats.Stats = c.stats
+			got := statsSeries(s, time.Now())
+			require.Equal(t, "docker.container.memory.bytes", got[0].Name)
+			require.InDelta(t, float64(c.want), got[0].Points[0].Value, 0)
+		})
+	}
 }
 
 func TestFormatFloat(t *testing.T) {
