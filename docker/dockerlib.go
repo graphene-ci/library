@@ -125,7 +125,9 @@ type Spec struct {
 	// Scrape is a prometheus metrics endpoint the container exposes
 	// (e.g. "http://localhost:9187/metrics"); the executor pulls it and
 	// ships the samples — histograms and summaries included — as this
-	// container's own metrics (Р-Н27).
+	// container's own metrics (Р-Н27). A user in the URL goes as Basic auth;
+	// the spec is readable by whoever may read the record, so no secret
+	// belongs there.
 	Scrape string `json:"scrape,omitempty"`
 	// ScrapeEvery is the scrape step: 15s when zero, never under 1s. It
 	// is the scrape's own and does not move the stats beat.

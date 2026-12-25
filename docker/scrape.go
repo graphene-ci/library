@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"sort"
@@ -120,7 +121,7 @@ func (s *scraper) loop(l *scrapeLoop) {
 	for {
 		if err := s.pull(ctx, l.target); err != nil && ctx.Err() == nil {
 			if err.Error() != said {
-				obs.Warn(ctx, "scrape failed: "+err.Error(), obs.Str("container", l.id), obs.Str("target", l.target))
+				obs.Warn(ctx, "scrape failed: "+err.Error(), obs.Str("container", l.id), obs.Str("target", shownTarget(l.target)))
 				said = err.Error()
 			}
 		} else {
@@ -141,7 +142,7 @@ func scrapeOnce(ctx context.Context, target string) {
 		return
 	}
 	if err := shipScrape(ctx, target); err != nil {
-		obs.Warn(ctx, "scrape failed: "+err.Error(), obs.Str("target", target))
+		obs.Warn(ctx, "scrape failed: "+err.Error(), obs.Str("target", shownTarget(target)))
 	}
 }
 
@@ -149,35 +150,54 @@ func scrapeOnce(ctx context.Context, target string) {
 // record's reference — no token and no sidecar collector (Р-Н27:
 // telemetry flows through the executor).
 func shipScrape(ctx context.Context, target string) error {
-	hctx, cancel := context.WithTimeout(ctx, scrapeTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(hctx, http.MethodGet, target, nil)
-	if err != nil {
-		return fmt.Errorf("target invalid: %w", err)
-	}
-	// The classic text exposition: every exporter speaks it, and it carries
-	// histograms as the buckets Prometheus stores.
-	req.Header.Set("Accept", string(expfmt.NewFormat(expfmt.TypeTextPlain)))
-	resp, err := http.DefaultClient.Do(req)
+	series, err := readExposition(ctx, target)
 	if err != nil {
 		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return errors.New("status " + resp.Status)
-	}
-	parser := expfmt.NewTextParser(model.UTF8Validation)
-	families, err := parser.TextToMetricFamilies(resp.Body)
-	if err != nil {
-		return fmt.Errorf("parse: %w", err)
 	}
 	// Each sample is shipped as READ — its value at the scrape's moment, a
 	// counter as a counter — never re-exported: a series ends when its
 	// exporter does, and rate() sees the source's own clock.
-	if err := shipSeries(ctx, scrapeSeries(families, time.Now())...); err != nil {
+	if err := shipSeries(ctx, series...); err != nil {
 		return fmt.Errorf("export: %w", err)
 	}
 	return nil
+}
+
+// readExposition pulls an endpoint and reads its answer, in the format the
+// answer says it has. A user the target's URL carries goes as Basic auth.
+func readExposition(ctx context.Context, target string) ([]obs.Series, error) {
+	hctx, cancel := context.WithTimeout(ctx, scrapeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(hctx, http.MethodGet, target, nil) //nolint:gosec // the target is what the container's own spec names
+	if err != nil {
+		return nil, invalidTarget(err)
+	}
+	req.Header.Set("Accept", scrapeAccept)
+	resp, err := http.DefaultClient.Do(req) //nolint:gosec // same: the spec's own endpoint
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New("status " + resp.Status)
+	}
+	if isOpenMetrics(resp.Header.Get("Content-Type")) {
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("read: %w", err)
+		}
+		series, err := openMetricsSeries(body, time.Now())
+		if err != nil {
+			return nil, fmt.Errorf("parse openmetrics: %w", err)
+		}
+		return series, nil
+	}
+	parser := expfmt.NewTextParser(model.UTF8Validation)
+	families, err := parser.TextToMetricFamilies(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("parse: %w", err)
+	}
+	return scrapeSeries(families, time.Now()), nil
 }
 
 // shipSeries exports scraped readings; a variable so tests can see what
@@ -201,8 +221,8 @@ var shipSeries = obs.Ship
 // summary's NaN quantile before any observation, a NaN sum) is not a
 // reading and is left out; the rest of the family still ships.
 //
-// Native (sparse) histograms are not converted: the scrape asks for the
-// text exposition, where they do not exist — a client that keeps a
+// Native (sparse) histograms are not converted: the scrape asks for
+// text expositions, where they do not exist — a client that keeps a
 // classic shape exposes its buckets there, one that is native-only
 // exposes _sum, _count and the "+Inf" bucket, and that is what ships.
 //
