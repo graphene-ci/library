@@ -170,19 +170,24 @@ func readExposition(ctx context.Context, target string) ([]obs.Series, error) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(hctx, http.MethodGet, target, nil) //nolint:gosec // the target is what the container's own spec names
 	if err != nil {
-		return nil, invalidTarget(err)
+		return nil, errTarget
+	}
+	if req.URL.Host == "" || req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		return nil, errTarget
 	}
 	req.Header.Set("Accept", scrapeAccept)
 	resp, err := http.DefaultClient.Do(req) //nolint:gosec // same: the spec's own endpoint
 	if err != nil {
-		return nil, err
+		return nil, withoutURL(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, errors.New("status " + resp.Status)
 	}
+	// One byte over, so a body of exactly the limit still ends as it should.
+	limited := &boundedReader{r: resp.Body, left: maxExposition + 1}
 	if isOpenMetrics(resp.Header.Get("Content-Type")) {
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(limited)
 		if err != nil {
 			return nil, fmt.Errorf("read: %w", err)
 		}
@@ -193,7 +198,7 @@ func readExposition(ctx context.Context, target string) ([]obs.Series, error) {
 		return series, nil
 	}
 	parser := expfmt.NewTextParser(model.UTF8Validation)
-	families, err := parser.TextToMetricFamilies(resp.Body)
+	families, err := parser.TextToMetricFamilies(limited)
 	if err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
 	}

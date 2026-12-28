@@ -121,22 +121,49 @@ func openMetricsLabels(ls promlabels.Labels) []obs.KV {
 	return out
 }
 
-// shownTarget is a target as a log may show it: a password it carries is
-// for the server alone.
+// shownTarget is a target as a log may show it: where, and nothing of how
+// to get in. A user, a password and a query — a token rides there as often
+// — are for the server alone.
 func shownTarget(target string) string {
 	u, err := url.Parse(target)
-	if err != nil {
+	if err != nil || u.Host == "" {
 		return "(not a URL)"
 	}
-	return u.Redacted()
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }
 
-// invalidTarget is a parse failure without the target's text, which may
-// carry a password.
-func invalidTarget(err error) error {
-	var parse *url.Error
-	if errors.As(err, &parse) {
-		err = parse.Err
+// errTarget is said without the parser's words: they quote the piece they
+// choked on, and that may be the password.
+var errTarget = errors.New("target invalid: want http(s)://host[:port]/path")
+
+// withoutURL is a request's failure without the URL net/http puts in front
+// of it.
+func withoutURL(err error) error {
+	var failed *url.Error
+	if errors.As(err, &failed) {
+		return failed.Err
 	}
-	return fmt.Errorf("target invalid: %w", err)
+	return err
+}
+
+// maxExposition bounds one answer; the largest seen is under a megabyte.
+const maxExposition = 64 << 20
+
+// errTooLarge ends a reading past maxExposition. The parsers would take a
+// silently cut body for the whole of it.
+var errTooLarge = fmt.Errorf("the answer is over %d MiB", maxExposition>>20)
+
+// boundedReader fails, rather than ends, past its limit.
+type boundedReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	if b.left <= 0 {
+		return 0, errTooLarge
+	}
+	n, err := b.r.Read(p[:min(int64(len(p)), b.left)])
+	b.left -= int64(n)
+	return n, err
 }

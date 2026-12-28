@@ -136,11 +136,40 @@ func TestScrapeTargetCredentials(t *testing.T) {
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "hunter2")
 
-	broken := strings.Replace(target, "127.0.0.1", "bad host", 1)
-	_, err = readExposition(context.Background(), broken)
-	require.Error(t, err)
-	require.NotContains(t, err.Error(), "hunter2")
-	require.NotContains(t, shownTarget(broken), "hunter2")
+	for _, bad := range []string{
+		strings.Replace(target, "127.0.0.1", "bad host", 1), "http://graphene:hun%zzter2@localhost/", "http://graphene:hunter2@localhost:port2/",
+		"graphene:hunter2@localhost", "ftp://graphene:hunter2@localhost/", target + "/m?token=hunter2",
+	} {
+		_, err = readExposition(context.Background(), bad)
+		require.Error(t, err, bad)
+		for _, secret := range []string{"hunter2", "hun%zz", "%zz", "ter2", "port2"} {
+			require.NotContains(t, err.Error(), secret, bad)
+			if secret != "port2" { // a port is no secret
+				require.NotContains(t, shownTarget(bad), secret, bad)
+			}
+		}
+	}
+	require.Equal(t, "http://localhost:9187/metrics", shownTarget("http://u:p@localhost:9187/metrics?token=x#y"))
+}
+
+// An answer without an end is refused, in either format, not read into
+// memory and not taken for a shorter one.
+func TestScrapeAnswerIsBounded(t *testing.T) {
+	t.Parallel()
+	for _, contentType := range []string{"text/plain; version=0.0.4", "application/openmetrics-text; version=1.0.0"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", contentType)
+			line := []byte("# " + strings.Repeat("x", 1<<20-3) + "\n")
+			for {
+				if _, err := w.Write(line); err != nil {
+					return
+				}
+			}
+		}))
+		_, err := readExposition(context.Background(), srv.URL)
+		require.ErrorContains(t, err, "over 64 MiB", contentType)
+		srv.Close()
+	}
 }
 
 // The real Trino, opt-in: GRAPHENE_TRINO_IT=<image>. It speaks OpenMetrics
