@@ -121,10 +121,10 @@ github.com/gopherex/schemapb/go v0.0.0-20260923103231-06c47e842fa3 h1:Zc4Gk38BYz
 github.com/gopherex/schemapb/go v0.0.0-20260923103231-06c47e842fa3/go.mod h1:g9W8TC7ZZyPXKp+eQuPv612T2d0ZGs/Y+AIR2RA8KYw=
 github.com/grafana/regexp v0.0.0-20250905093917-f7b3be9d1853 h1:cLN4IBkmkYZNnk7EAJ0BHIethd+J6LqxFNw5mSiI2bM=
 github.com/grafana/regexp v0.0.0-20250905093917-f7b3be9d1853/go.mod h1:+JKpmjMGhpgPL+rXZ5nsZieVzvarn86asRlBg4uNGnk=
-github.com/graphene-ci/pipeline v0.2.26 h1:idjFrM9aDcndUqrxxaV6uVox8cIEHV7+UJP31ufA5Rk=
-github.com/graphene-ci/pipeline v0.2.26/go.mod h1:GwgBBGjI9A7sxilE6r8TZli0r5wbCT/okKtkFG8gcLE=
-github.com/graphene-ci/temporal-entity v0.1.1 h1:6adZ9koQxvdH8D29+b8PqeGxQbX5dasdJ/m+qqVpUwk=
-github.com/graphene-ci/temporal-entity v0.1.1/go.mod h1:/dueP9d/i14iEJHNIjQVOYvbiRHZVXMmWUQYIYnBUd8=
+github.com/graphene-ci/pipeline v0.2.38 h1:nogZ/bbS+tXDNqpxF11/lseZWRsrhWdgQJ6e4lgfBuo=
+github.com/graphene-ci/pipeline v0.2.38/go.mod h1:Sj5aO9mEjZfy/NhlKxMfjZANGIwHhYgQqsqaQIZDC50=
+github.com/graphene-ci/temporal-entity v0.1.4 h1:2Jiabi2WEH5MorwDjWQ+YUMkHGpHxtD1ScQHMj9OmK0=
+github.com/graphene-ci/temporal-entity v0.1.4/go.mod h1:/dueP9d/i14iEJHNIjQVOYvbiRHZVXMmWUQYIYnBUd8=
 github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3 h1:B+8ClL/kCQkRiU82d9xajRPKYMrB7E0MbtzWVi1K4ns=
 github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3/go.mod h1:NbCUVmiS4foBGBHOYlCT25+YmGpJ32dZPi75pGEUpj4=
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.30.0 h1:/Tnpcb2E0Pz/tN9s3bfEY2Q8ePCEX9iuS+cneUwncnw=

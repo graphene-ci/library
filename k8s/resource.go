@@ -323,7 +323,7 @@ func makeDeclare(cl client.Client, registry map[string]*kindEntry) func(context.
 			case entity.PhaseCreating:
 				// keep polling
 			}
-			activity.RecordHeartbeat(ctx, string(out.Phase))
+			activity.RecordHeartbeat(ctx, out.Progress(req.Kind+"/"+req.Name))
 			select {
 			case <-ctx.Done():
 				return k8sState{}, ctx.Err()

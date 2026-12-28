@@ -58,6 +58,19 @@ func Summary(cs []Condition) string {
 	return strings.Join(parts, "; ")
 }
 
+// Refusals are the conditions that say something is wrong and what: False
+// with a message. "Ready=False (Creating)" is the ordinary course and is
+// not among them.
+func Refusals(cs []Condition) []Condition {
+	var out []Condition
+	for _, c := range cs {
+		if c.Status == "False" && c.Message != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // Explain appends the last observed conditions to an error's text — the
 // cloud's own reason belongs in the failure, not only in its logs.
 func Explain(msg string, cs []Condition) string {

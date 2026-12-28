@@ -199,7 +199,7 @@ func (k kindDef[Spec, Out]) declarer(def *entdefine.Definition[Spec, hostState[S
 				return nil, fmt.Errorf("%s %s is going away (phase %s)", k.kind, req.Name, desc.Phase)
 			case entity.PhaseCreating:
 			}
-			temporalactivity.RecordHeartbeat(ctx, string(desc.Phase))
+			temporalactivity.RecordHeartbeat(ctx, desc.Progress(string(k.kind)+"/"+req.Name))
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()

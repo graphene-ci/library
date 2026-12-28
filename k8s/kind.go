@@ -270,6 +270,9 @@ func (e *kindEntry) converge(ctx workflow.Context, spec k8sSpec) (k8sState, erro
 			// not a line in the timeout twenty minutes later.
 			if res.Summary != probe.Reported {
 				probe.Reported = res.Summary
+				// And whoever waits for the record hears the refusal it is
+				// waiting out, until the controller stops saying it.
+				entdefine.Say(ctx, contract.Summary(contract.Refusals(res.Conditions)))
 				_ = workflow.ExecuteActivity(actx, conditionsActivityName, conditionsNote{Conditions: res.Conditions}).Get(ctx, nil)
 			}
 			if res.Failure != "" {

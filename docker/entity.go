@@ -430,7 +430,7 @@ func declareOne[Spec, State any](ctx context.Context, cl *entclient.Client[Spec,
 		case entity.PhaseCreating:
 			// keep polling
 		}
-		temporalactivity.RecordHeartbeat(ctx, string(desc.Phase))
+		temporalactivity.RecordHeartbeat(ctx, desc.Progress(kind+"/"+name))
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()

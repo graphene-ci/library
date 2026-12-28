@@ -243,7 +243,7 @@ func makeDeclare(cl client.Client, declared *entdefine.Definition[fileSpec, file
 				return nil, fmt.Errorf("file %s is going away (phase %s)", req.Name, desc.Phase)
 			case entity.PhaseCreating:
 			}
-			temporalactivity.RecordHeartbeat(ctx, string(desc.Phase))
+			temporalactivity.RecordHeartbeat(ctx, desc.Progress(string(FileKind)+"/"+req.Name))
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
